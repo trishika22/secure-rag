@@ -6,16 +6,20 @@ from dotenv import load_dotenv
 from app.rag import run_pipeline
 from urllib.parse import urlencode
 from app.auth import get_current_user
+from app.rate_limit import RateLimiter
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import RedirectResponse
 from fastapi import FastAPI, Depends, Request, APIRouter
 from starlette.middleware.sessions import SessionMiddleware
 
+
 load_dotenv()
 
 RATELIMITER_LIMIT = int(os.getenv("RATELIMITER_LIMIT", 5))
 RATELIMITER_WINDOW_SIZE_IN_SEC = int(os.getenv("RATELIMITER_WINDOW_SIZE_IN_SEC", 60))
+
+limiter = RateLimiter(limit = RATELIMITER_LIMIT, window_seconds = RATELIMITER_WINDOW_SIZE_IN_SEC)
 
 logging.basicConfig(
     level=logging.INFO,
