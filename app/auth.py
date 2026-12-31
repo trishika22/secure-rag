@@ -24,6 +24,14 @@ jwks_client = PyJWKClient(JWKS_URL)
 
 
 def get_current_user(request: Request):
+    print("METHOD:", request.method)
+    print("URL:", request.url)
+    print("PATH:", request.url.path)
+    print("CLIENT:", request.client)
+    print("HEADERS:", dict(request.headers))
+    print("COOKIE NAMES:", list(request.cookies.keys()))
+    print("SESSION KEYS:", list(request.session.keys()))
+    
     token = request.session.get("access_token")
 
     if not token:
@@ -34,6 +42,8 @@ def get_current_user(request: Request):
 
     try:
         signing_key = jwks_client.get_signing_key_from_jwt(token)
+        print(signing_key)
+        print(signing_key.key)
 
         print("EXPECTED ISSUER:", ISSUER)
         print("TOKEN ISSUER:", jwt.decode(token, options={"verify_signature": False}).get("iss"))

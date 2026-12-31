@@ -1,23 +1,21 @@
 import os
-import requests
-from fastapi.responses import RedirectResponse
-from fastapi import FastAPI, Depends, Request
-from starlette.middleware.sessions import SessionMiddleware
-from urllib.parse import urlencode
-import re
 import logging
-import time
+import requests
 from pydantic import BaseModel
-from app.auth import get_current_user
 from dotenv import load_dotenv
-from azure.identity import ClientSecretCredential, get_bearer_token_provider
-from openai import AzureOpenAI
-from fastapi.staticfiles import StaticFiles
+from app.rag import run_pipeline
+from urllib.parse import urlencode
+from app.auth import get_current_user
 from fastapi.responses import FileResponse
-
-
+from fastapi.staticfiles import StaticFiles
+from fastapi.responses import RedirectResponse
+from fastapi import FastAPI, Depends, Request, APIRouter
+from starlette.middleware.sessions import SessionMiddleware
 
 load_dotenv()
+
+RATELIMITER_LIMIT = int(os.getenv("RATELIMITER_LIMIT", 5))
+RATELIMITER_WINDOW_SIZE_IN_SEC = int(os.getenv("RATELIMITER_WINDOW_SIZE_IN_SEC", 60))
 
 logging.basicConfig(
     level=logging.INFO,
@@ -26,32 +24,8 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 logging.getLogger("azure").setLevel(logging.WARNING)
 
-SEARCH_ENDPOINT = os.getenv("AZURE_SEARCH_ENDPOINT")
-SEARCH_INDEX = os.getenv("AZURE_SEARCH_INDEX")
-SEARCH_API_KEY = os.getenv("AZURE_SEARCH_API_KEY")
-
-AZURE_OPENAI_ENDPOINT = os.getenv("AZURE_OPENAI_ENDPOINT")
-AZURE_OPENAI_DEPLOYMENT = os.getenv("AZURE_OPENAI_DEPLOYMENT")
-
 API_URI = os.getenv("AZURE_API_URI")
 LOGIN_SCOPE = f"openid profile email {API_URI}/access_as_user"
-
-credential = ClientSecretCredential(
-    tenant_id=os.getenv("AZURE_TENANT_ID"),
-    client_id=os.getenv("AZURE_BACKEND_CLIENT_ID"),
-    client_secret=os.getenv("AZURE_BACKEND_CLIENT_SECRET"),
-)
-
-token_provider = get_bearer_token_provider(
-    credential,
-    "https://cognitiveservices.azure.com/.default"
-)
-
-openai_client = AzureOpenAI(
-    azure_endpoint=AZURE_OPENAI_ENDPOINT,
-    azure_ad_token_provider=token_provider,
-    api_version="2025-04-01-preview",
-)
 
 app = FastAPI()
 app.add_middleware(
@@ -60,21 +34,21 @@ app.add_middleware(
     same_site="lax",
     https_only=False,
 )
-
-GUID = re.compile(r"^[0-9a-fA-F-]{36}$")
-
-
-def build_access_filter(groups):
-    """Chunks match if any of their groups is one of the user's groups."""
-    valid = [g for g in groups if GUID.match(g)]
-    if not valid:
-        return None
-    return f"access_groups/any(g: search.in(g, '{','.join(valid)}', ','))"
+router = APIRouter(
+    prefix="/api/v1"
+)
+app.include_router(router)
 
 class AskRequest(BaseModel):
     question: str
 
 app.mount("/static", StaticFiles(directory="static"), name="static")
+
+# Local demo (persona picker + authorization toggle). Off unless DEMO_MODE=true.
+if os.getenv("DEMO_MODE", "").lower() == "true":
+    from app.demo import router as demo_router
+    app.include_router(demo_router)
+    logger.warning("DEMO_MODE is on: /demo routes are enabled for localhost only")
 
 
 @app.get("/")
@@ -90,7 +64,7 @@ def health():
     }
 
 
-@app.get("/me")
+@router.get("/me")
 def me(user=Depends(get_current_user)):
     return {
         "name": user.get("name"),
@@ -98,143 +72,18 @@ def me(user=Depends(get_current_user)):
         "scope": user.get("scp"),
     }
 
-@app.post("/ask")
+@router.post("/ask")
 def ask(
     request: AskRequest,
     user=Depends(get_current_user)
 ):
-    # 1. Get user's groups
-    groups = user.get("groups", [])
+    # Groups come from the validated token. Authorization is always on here.
+    result = run_pipeline(request.question, user.get("groups", []), apply_authz=True)
 
-    # 2. Build authorization filter. No valid groups means no search at all.
-    search_filter = build_access_filter(groups)
-
-    if search_filter is None:
-        return {
-            "question": request.question,
-            "answer": "You don't have access to any documents.",
-            "results": []
-        }
-
-    # 3. Search Azure AI Search
-    search_url = (
-        f"{SEARCH_ENDPOINT}/indexes/"
-        f"{SEARCH_INDEX}/docs/search?api-version=2025-09-01"
-    )
-
-    search_body = {
-        "vectorQueries": [
-            {
-                "kind": "text",
-                "text": request.question,
-                "fields": "text_vector",
-                "k": 5
-            }
-        ],
-        "filter": search_filter,
-        "top": 5,
-        "select": "chunk_id,parent_id,chunk,title,access_groups"
-    }
-
-    search_headers = {
-        "Content-Type": "application/json",
-        "api-key": SEARCH_API_KEY
-    }
-
-    search_response = requests.post(
-        search_url,
-        headers=search_headers,
-        json=search_body
-    )
-
-    search_response.raise_for_status()
-
-    results = search_response.json()["value"]
-
-    # 4. Keep only sufficiently relevant results
-    MIN_SCORE = 0.70
-
-    authorized_relevant_results = [
-        result
-        for result in results
-        if result.get("@search.score", 0) >= MIN_SCORE
-    ]
-
-    # 5. If nothing relevant was found, don't call the LLM
-    if not authorized_relevant_results:
-        return {
-            "question": request.question,
-            "answer": "I couldn't find relevant information in the documents you have access to.",
-            "results": []
-        }
-
-    # 6. Build context for the LLM
-    context = "\n\n".join(
-        f"Document: {result.get('title', 'Unknown')}\n"
-        f"{result.get('chunk', '')}"
-        for result in authorized_relevant_results
-    )
-
-    # 7. Call Azure OpenAI
-    prompt = f"""
-Answer the user's question using ONLY the provided context.
-
-If the answer cannot be found in the context, say:
-"I don't have enough information in the documents I can access."
-
-Context:
-{context}
-
-User question:
-{request.question}
-"""
-    start = time.perf_counter()
-    response = openai_client.chat.completions.create(
-        model=AZURE_OPENAI_DEPLOYMENT,
-        messages=[
-            {
-                "role": "system",
-                "content": (
-                    "You are a secure enterprise RAG assistant. "
-                    "Answer the user's question ONLY using the provided context. "
-                    "Do not use outside knowledge or make up information. "
-                    "If the context does not contain enough information to answer, "
-                    "say: 'I couldn't find enough information in the documents you have access to.'"
-                ),
-            },
-            {
-                "role": "user",
-                "content": prompt,
-            },
-        ],
-        max_completion_tokens=1000
-    )
-    latency_ms = (time.perf_counter() - start) * 1000
-
-    logger.info(
-        "ask completed: finish=%s prompt_tokens=%s completion_tokens=%s total_tokens=%s latency_ms=%.0f",
-        response.choices[0].finish_reason,
-        response.usage.prompt_tokens,
-        response.usage.completion_tokens,
-        response.usage.total_tokens,
-        latency_ms,
-    )
-
-   
-    answer = response.choices[0].message.content
-
-    # 8. Return answer + sources
     return {
         "question": request.question,
-        "answer": answer,
-        "sources": [
-            {
-                "title": result.get("title"),
-                "chunk_id": result.get("chunk_id"),
-                "score": result.get("@search.score")
-            }
-            for result in authorized_relevant_results
-        ]
+        "answer": result["answer"],
+        "sources": result["sources"],
     }
 
 @app.get("/login")
@@ -255,6 +104,9 @@ def login():
         f"https://login.microsoftonline.com/{tenant_id}/oauth2/v2.0/authorize?"
         + urlencode(params)
     )
+
+    print(url)
+    print(RedirectResponse(url))
 
     return RedirectResponse(url)
 
@@ -281,6 +133,8 @@ def auth_callback(request: Request, code: str):
 
     response = requests.post(token_url, data=data)
 
+    print(response)
+
     if response.status_code != 200:
         return {
             "error": "Token exchange failed",
@@ -288,8 +142,10 @@ def auth_callback(request: Request, code: str):
         }
 
     tokens = response.json()
+    print(tokens)
 
     access_token = tokens.get("access_token")
+    print(access_token)
 
     if not access_token:
         return {
